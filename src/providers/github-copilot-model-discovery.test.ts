@@ -166,6 +166,90 @@ describe("GitHub Copilot live model discovery", () => {
     expect(otherBase).toEqual({ status: "unavailable", models: [] });
   });
 
+  it("routes by advertised supported_endpoints and carries Copilot request metadata", () => {
+    const models = normalizeGitHubCopilotModelsResponse(
+      {
+        data: [
+          visible("claude-opus-5.5", {
+            supported_endpoints: ["/v1/messages", "/chat/completions"],
+            capabilities: {
+              type: "chat",
+              family: "claude-opus-5.5",
+              supports: {
+                tool_calls: true,
+                streaming: true,
+                adaptive_thinking: true,
+                reasoning_effort: ["low", "medium", "high", "xhigh", "max"],
+              },
+              limits: { max_context_window_tokens: 1_000_000, max_output_tokens: 128_000 },
+            },
+          }),
+          visible("claude-haiku-4.5", {
+            supported_endpoints: ["/chat/completions", "/v1/messages"],
+            capabilities: {
+              type: "chat",
+              family: "claude-haiku-4.5",
+              supports: { tool_calls: true, streaming: true, max_thinking_budget: 32_000 },
+            },
+          }),
+          visible("gemini-4-carbon", { supported_endpoints: ["/chat/completions"] }),
+          visible("grok-4.7", { vendor: "xAI", supported_endpoints: ["/responses"] }),
+          visible("mai-code-2", {
+            vendor: "Microsoft",
+            supported_endpoints: ["/responses", "ws:/responses"],
+            capabilities: {
+              type: "chat",
+              family: "vscModelF",
+              supports: { tool_calls: true, streaming: true, reasoning_effort: ["low", "high"] },
+            },
+          }),
+          visible("ws-only", { vendor: "Microsoft", supported_endpoints: ["ws:/realtime"] }),
+        ],
+      },
+      "https://api.example.test",
+    );
+    expect(models.map(({ id, api }) => [id, api])).toEqual([
+      ["claude-opus-5.5", "anthropic-messages"],
+      ["claude-haiku-4.5", "anthropic-messages"],
+      ["gemini-4-carbon", "openai-completions"],
+      ["grok-4.7", "openai-responses"],
+      ["mai-code-2", "openai-responses"],
+    ]);
+    for (const model of models) {
+      expect(model.headers?.["Editor-Version"]).toBeTruthy();
+      expect(model.headers?.["Copilot-Integration-Id"]).toBe("vscode-chat");
+    }
+    expect(models[0]).toMatchObject({
+      reasoning: true,
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      openclawCopilot: {
+        adaptiveThinking: true,
+        reasoningEffort: ["low", "medium", "high", "xhigh", "max"],
+      },
+    });
+    // Budget-thinking Claude without reasoning_effort still exposes thinking.
+    expect(models[1]).toMatchObject({
+      reasoning: true,
+      openclawCopilot: { adaptiveThinking: false, reasoningEffort: [] },
+    });
+  });
+
+  it("sends Copilot IDE headers on the /models request", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(response([visible("gpt-new")])) as typeof fetch;
+    await discoverGitHubCopilotModels({
+      githubToken: "account-h",
+      fetchImpl,
+      resolveTokenImpl: exchange("https://api.h.test"),
+    });
+    const init = (fetchImpl as unknown as ReturnType<typeof vi.fn>).mock
+      .calls[0]?.[1] as RequestInit;
+    const headers = init.headers as Record<string, string>;
+    expect(headers["Editor-Version"]).toBeTruthy();
+    expect(headers["Copilot-Integration-Id"]).toBe("vscode-chat");
+    expect(headers.Authorization).toBe("Bearer short-lived-secret");
+  });
+
   it("does not mutate config or expose bearer values in returned definitions", async () => {
     const config = { agents: { defaults: { models: { "github-copilot/gpt-new": {} } } } };
     const before = structuredClone(config);
