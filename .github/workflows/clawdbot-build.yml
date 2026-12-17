@@ -22,6 +22,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    name: Type check and related tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Enable pinned pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.23.0 --activate
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check (fail on errors in changed files)
+        shell: bash
+        run: |
+          set +e -uo pipefail
+          base_ref="${{ github.base_ref || 'clawdbot-stable' }}"
+          git fetch -q origin "$base_ref"
+          changed="$(git diff --name-only "origin/$base_ref"...HEAD -- '*.ts' '*.tsx' '*.mts')"
+          echo "Changed TypeScript files:"; echo "$changed"
+          pnpm tsgo > tsgo.log 2>&1
+          status=$?
+          echo "tsgo exit=$status (the pinned base has known pre-existing errors elsewhere)"
+          echo "tsgo errors: $(grep -c 'error TS' tsgo.log)"; tail -40 tsgo.log
+          if [ "$status" -ne 0 ] && ! grep -q 'error TS' tsgo.log; then
+            echo "::error::tsgo failed without reporting type errors (tool failure)"; exit 1
+          fi
+          fail=0
+          for f in $changed; do
+            if grep -q "^$f" tsgo.log; then grep "^$f" tsgo.log; fail=1; fi
+          done
+          exit $fail
+
+      - name: Tests related to changed files
+        run: pnpm exec vitest run --changed "origin/${{ github.base_ref || 'clawdbot-stable' }}" --passWithNoTests
+
   package:
     name: Build and smoke-test package
     runs-on: ubuntu-24.04

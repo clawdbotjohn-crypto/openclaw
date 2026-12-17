@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 import type { Api, Model } from "@mariozechner/pi-ai";
 import { resolveApiKeyForProvider } from "../agents/model-auth.js";
 import type { OpenClawConfig } from "../config/config.js";
+import {
+  ensureGitHubCopilotRequestCompat,
+  GITHUB_COPILOT_IDE_HEADERS,
+  type GitHubCopilotDiscoveredModel,
+} from "./github-copilot-request-compat.js";
 import { resolveCopilotApiToken } from "./github-copilot-token.js";
 
 const CACHE_TTL_MS = 30_000;
@@ -76,11 +81,33 @@ function optionalStringArray(parent: JsonObject, key: string): string[] | null |
   return value;
 }
 
-function resolveApi(params: { id: string; vendor?: string; family?: string }): Api | undefined {
+function resolveApi(params: {
+  id: string;
+  vendor?: string;
+  family?: string;
+  endpoints?: string[] | null;
+}): Api | undefined {
   const vendor = params.vendor?.toLowerCase() ?? "";
   const family = params.family?.toLowerCase() ?? "";
   const identity = `${family} ${params.id.toLowerCase()}`;
-  if (vendor === "anthropic" || identity.includes("claude")) {
+  const isClaude = vendor === "anthropic" || identity.includes("claude");
+  // Prefer the account catalog's advertised endpoints over name heuristics so
+  // vendors without a known prefix (xAI grok, Microsoft mai-code, experimental
+  // rows) route to whichever wire protocol Copilot actually serves for them.
+  if (Array.isArray(params.endpoints)) {
+    const endpoints = new Set(params.endpoints.map((entry) => entry.toLowerCase()));
+    if (isClaude && endpoints.has("/v1/messages")) {
+      return "anthropic-messages";
+    }
+    if (endpoints.has("/responses") || endpoints.has("ws:/responses")) {
+      return "openai-responses";
+    }
+    if (endpoints.has("/chat/completions")) {
+      return "openai-completions";
+    }
+    return undefined;
+  }
+  if (isClaude) {
     return "anthropic-messages";
   }
   if (identity.includes("gemini")) {
@@ -124,6 +151,9 @@ export function normalizeGitHubCopilotModelsResponse(
     const streaming = optionalBoolean(supports, "streaming");
     const vision = optionalBoolean(supports, "vision");
     const reasoningEffort = optionalStringArray(supports, "reasoning_effort");
+    const adaptiveThinking = optionalBoolean(supports, "adaptive_thinking");
+    const maxThinkingBudget = optionalPositiveNumber(supports, "max_thinking_budget");
+    const endpoints = optionalStringArray(raw, "supported_endpoints");
 
     // Account visibility and executable chat/tool evidence are mandatory.
     if (
@@ -140,19 +170,24 @@ export function normalizeGitHubCopilotModelsResponse(
     ) {
       continue;
     }
-    const api = resolveApi({ id, vendor, family });
+    const api = resolveApi({ id, vendor, family, endpoints });
     const identity = id.toLowerCase();
     if (!api || seen.has(identity)) {
       continue;
     }
     seen.add(identity);
-    models.push({
+    const efforts = Array.isArray(reasoningEffort) ? [...reasoningEffort] : [];
+    const model: GitHubCopilotDiscoveredModel = {
       id,
       name: name || id,
       api,
       provider: PROVIDER,
       baseUrl,
-      reasoning: Array.isArray(reasoningEffort) && reasoningEffort.length > 0,
+      headers: { ...GITHUB_COPILOT_IDE_HEADERS },
+      reasoning:
+        efforts.length > 0 ||
+        adaptiveThinking === true ||
+        (api === "anthropic-messages" && maxThinkingBudget !== undefined),
       input: vision === true ? ["text", "image"] : ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow:
@@ -160,7 +195,9 @@ export function normalizeGitHubCopilotModelsResponse(
         optionalPositiveNumber(limits, "max_prompt_tokens") ??
         DEFAULT_CONTEXT_WINDOW,
       maxTokens: optionalPositiveNumber(limits, "max_output_tokens") ?? DEFAULT_MAX_TOKENS,
-    } as Model<Api>);
+      openclawCopilot: { adaptiveThinking: adaptiveThinking === true, reasoningEffort: efforts },
+    } as GitHubCopilotDiscoveredModel;
+    models.push(model);
   }
   return models;
 }
@@ -212,7 +249,11 @@ export async function discoverGitHubCopilotModels(params: {
     try {
       const response = await (params.fetchImpl ?? fetch)(`${baseUrl}/models`, {
         method: "GET",
-        headers: { Authorization: `Bearer ${exchanged.token}`, Accept: "application/json" },
+        headers: {
+          ...GITHUB_COPILOT_IDE_HEADERS,
+          Authorization: `Bearer ${exchanged.token}`,
+          Accept: "application/json",
+        },
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (!response.ok) {
@@ -243,6 +284,7 @@ export async function prepareGitHubCopilotModels(params: {
   agentDir?: string;
   profileId?: string;
 }): Promise<CopilotDiscoveryResult> {
+  ensureGitHubCopilotRequestCompat();
   try {
     const auth = await resolveApiKeyForProvider({
       provider: PROVIDER,
