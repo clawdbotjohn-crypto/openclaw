@@ -4,6 +4,7 @@ import { withTempHome as withTempHomeBase } from "../../test/helpers/temp-home.j
 import { runEmbeddedPiAgent } from "../agents/pi-embedded.js";
 import { runSubagentAnnounceFlow } from "../agents/subagent-announce.js";
 import type { CliDeps } from "../cli/deps.js";
+import { callGateway } from "../gateway/call.js";
 import { runCronIsolatedAgentTurn } from "./isolated-agent.js";
 import { makeCfg, makeJob, writeSessionStore } from "./isolated-agent.test-harness.js";
 import { setupIsolatedAgentTurnMocks } from "./isolated-agent.test-setup.js";
@@ -184,15 +185,17 @@ describe("runCronIsolatedAgentTurn", () => {
         lane: "cron",
       });
 
+      // Text-only announce output is sent directly; the cron session is kept.
       expect(keepRes.status).toBe("ok");
-      expect(runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
-      const keepArgs = vi.mocked(runSubagentAnnounceFlow).mock.calls[0]?.[0] as
-        | { cleanup?: "keep" | "delete" }
-        | undefined;
-      expect(keepArgs?.cleanup).toBe("keep");
-      expect(deps.sendMessageTelegram).not.toHaveBeenCalled();
+      expect(keepRes.delivered).toBe(true);
+      expect(runSubagentAnnounceFlow).not.toHaveBeenCalled();
+      expect(deps.sendMessageTelegram).toHaveBeenCalledTimes(1);
+      expect(callGateway).not.toHaveBeenCalledWith(
+        expect.objectContaining({ method: "sessions.delete" }),
+      );
 
-      vi.mocked(runSubagentAnnounceFlow).mockClear();
+      vi.mocked(deps.sendMessageTelegram).mockClear();
+      vi.mocked(callGateway).mockClear();
 
       const deleteRes = await runCronIsolatedAgentTurn({
         cfg,
@@ -210,13 +213,14 @@ describe("runCronIsolatedAgentTurn", () => {
         lane: "cron",
       });
 
+      // One-shot jobs are sent directly, then their cron session is deleted.
       expect(deleteRes.status).toBe("ok");
-      expect(runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
-      const deleteArgs = vi.mocked(runSubagentAnnounceFlow).mock.calls[0]?.[0] as
-        | { cleanup?: "keep" | "delete" }
-        | undefined;
-      expect(deleteArgs?.cleanup).toBe("delete");
-      expect(deps.sendMessageTelegram).not.toHaveBeenCalled();
+      expect(deleteRes.delivered).toBe(true);
+      expect(runSubagentAnnounceFlow).not.toHaveBeenCalled();
+      expect(deps.sendMessageTelegram).toHaveBeenCalledTimes(1);
+      expect(callGateway).toHaveBeenCalledWith(
+        expect.objectContaining({ method: "sessions.delete" }),
+      );
     });
   });
 
@@ -244,7 +248,7 @@ describe("runCronIsolatedAgentTurn", () => {
     });
   });
 
-  it("uses a unique announce childRunId for each cron run", async () => {
+  it("sends each cron run's final directly exactly once", async () => {
     await withTempHome(async (home) => {
       const storePath = await writeSessionStore(home, {
         lastProvider: "telegram",
@@ -297,16 +301,20 @@ describe("runCronIsolatedAgentTurn", () => {
         nowSpy.mockRestore();
       }
 
-      expect(runSubagentAnnounceFlow).toHaveBeenCalledTimes(2);
-      const firstArgs = vi.mocked(runSubagentAnnounceFlow).mock.calls[0]?.[0] as
-        | { childRunId?: string }
-        | undefined;
-      const secondArgs = vi.mocked(runSubagentAnnounceFlow).mock.calls[1]?.[0] as
-        | { childRunId?: string }
-        | undefined;
-      expect(firstArgs?.childRunId).toBeTruthy();
-      expect(secondArgs?.childRunId).toBeTruthy();
-      expect(secondArgs?.childRunId).not.toBe(firstArgs?.childRunId);
+      expect(runSubagentAnnounceFlow).not.toHaveBeenCalled();
+      expect(deps.sendMessageTelegram).toHaveBeenCalledTimes(2);
+      expect(deps.sendMessageTelegram).toHaveBeenNthCalledWith(
+        1,
+        "123",
+        "final summary",
+        expect.anything(),
+      );
+      expect(deps.sendMessageTelegram).toHaveBeenNthCalledWith(
+        2,
+        "123",
+        "final summary",
+        expect.anything(),
+      );
     });
   });
 });
