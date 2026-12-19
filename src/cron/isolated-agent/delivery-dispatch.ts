@@ -18,7 +18,9 @@ import type { DeliveryTargetResolution } from "./delivery-target.js";
 import { pickSummaryFromOutput } from "./helpers.js";
 import type { RunCronAgentTurnResult } from "./run.js";
 import {
+  countUnsettledDescendantRunsSince,
   expectsSubagentFollowup,
+  hasTrailingSilentReplyToken,
   isLikelyInterimCronMessage,
   readDescendantSubagentFallbackReply,
   waitForDescendantSubagentSummary,
@@ -261,19 +263,32 @@ export async function dispatchCronDelivery(
     const initialSynthesizedText = synthesizedText.trim();
     let activeSubagentRuns = countActiveDescendantRuns(params.agentSessionKey);
     const expectedSubagentFollowup = expectsSubagentFollowup(initialSynthesizedText);
-    const hadActiveDescendants = activeSubagentRuns > 0;
-    if (activeSubagentRuns > 0 || expectedSubagentFollowup) {
+    // The parent may end its turn with an interim reply (for example
+    // "Waiting for the child.\n\nNO_REPLY") after its children finished but before
+    // their completion callbacks have started the parent's follow-up turn. That
+    // follow-up turn writes the real final, so wait for it instead of sending the interim.
+    const awaitingDescendantCallbacks =
+      isLikelyInterimCronMessage(initialSynthesizedText) &&
+      countUnsettledDescendantRunsSince(params.agentSessionKey, params.runStartedAt) > 0;
+    const hadActiveDescendants = activeSubagentRuns > 0 || awaitingDescendantCallbacks;
+    if (hadActiveDescendants || expectedSubagentFollowup) {
       let finalReply = await waitForDescendantSubagentSummary({
         sessionKey: params.agentSessionKey,
         initialReply: initialSynthesizedText,
         timeoutMs: params.timeoutMs,
-        observedActiveDescendants: activeSubagentRuns > 0 || expectedSubagentFollowup,
+        observedActiveDescendants: true,
+        // Also wait for this run's descendant callbacks (and the parent turn they trigger).
+        runStartedAt: params.runStartedAt,
+        parentSessionId: params.runSessionId,
+        abortSignal: params.abortSignal,
       });
       activeSubagentRuns = countActiveDescendantRuns(params.agentSessionKey);
       if (
         !finalReply &&
         activeSubagentRuns === 0 &&
-        (hadActiveDescendants || expectedSubagentFollowup)
+        // A parent that marked its interim reply silent chose to stay silent unless its
+        // own follow-up says something; do not substitute raw child output for it.
+        !hasTrailingSilentReplyToken(initialSynthesizedText)
       ) {
         finalReply = await readDescendantSubagentFallbackReply({
           sessionKey: params.agentSessionKey,

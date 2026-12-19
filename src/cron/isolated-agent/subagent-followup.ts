@@ -1,17 +1,34 @@
+import { isEmbeddedPiRunActive } from "../../agents/pi-embedded-runner/runs.js";
 import {
   countActiveDescendantRuns,
   listDescendantRunsForRequester,
 } from "../../agents/subagent-registry.js";
 import { readLatestAssistantReply } from "../../agents/tools/agent-step.js";
-import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
+import {
+  isSilentReplyText,
+  SILENT_REPLY_TOKEN,
+  stripSilentToken,
+} from "../../auto-reply/tokens.js";
 
-const CRON_SUBAGENT_WAIT_POLL_MS = 500;
 const CRON_SUBAGENT_WAIT_MIN_MS = 30_000;
-const CRON_SUBAGENT_FINAL_REPLY_GRACE_MS = 5_000;
+
+function resolveWaitTimings() {
+  const fast = process.env.OPENCLAW_TEST_FAST === "1";
+  return { pollMs: fast ? 5 : 500, finalReplyGraceMs: fast ? 100 : 5_000 };
+}
+
+/**
+ * Text that ends with the silent token (e.g. "Waiting for the child.\n\nNO_REPLY") is the
+ * parent explicitly marking its reply as not user-facing while it waits for descendants.
+ */
+export function hasTrailingSilentReplyToken(value: string): boolean {
+  const text = value.trim();
+  return Boolean(text) && !isSilentReplyText(text) && stripSilentToken(text) !== text;
+}
 
 export function isLikelyInterimCronMessage(value: string): boolean {
   const text = value.trim();
-  if (!text) {
+  if (!text || hasTrailingSilentReplyToken(text)) {
     return true;
   }
   const normalized = text.toLowerCase().replace(/\s+/g, " ");
@@ -53,6 +70,21 @@ export function expectsSubagentFollowup(value: string): boolean {
     "wait for them to report back",
   ];
   return hints.some((hint) => normalized.includes(hint));
+}
+
+/** Descendant runs spawned by this cron run (ignores records left by earlier runs of the job). */
+function listDescendantRunsSince(sessionKey: string, sinceMs: number) {
+  return listDescendantRunsForRequester(sessionKey).filter((entry) => entry.createdAt >= sinceMs);
+}
+
+/**
+ * Counts this run's descendants that are still running or whose completion callback
+ * (the announce that triggers the parent's follow-up turn) has not finished yet.
+ */
+export function countUnsettledDescendantRunsSince(sessionKey: string, sinceMs: number): number {
+  return listDescendantRunsSince(sessionKey, sinceMs).filter(
+    (entry) => typeof entry.endedAt !== "number" || typeof entry.cleanupCompletedAt !== "number",
+  ).length;
 }
 
 export async function readDescendantSubagentFallbackReply(params: {
@@ -108,17 +140,40 @@ export async function waitForDescendantSubagentSummary(params: {
   initialReply?: string;
   timeoutMs: number;
   observedActiveDescendants?: boolean;
+  /** When set, also wait for this run's descendant completion callbacks to settle. */
+  runStartedAt?: number;
+  /** Parent session id; a callback-triggered parent turn in progress is waited for. */
+  parentSessionId?: string;
+  abortSignal?: AbortSignal;
 }): Promise<string | undefined> {
+  const { pollMs, finalReplyGraceMs } = resolveWaitTimings();
   const initialReply = params.initialReply?.trim();
   const deadline = Date.now() + Math.max(CRON_SUBAGENT_WAIT_MIN_MS, Math.floor(params.timeoutMs));
   let sawActiveDescendants = params.observedActiveDescendants === true;
   let drainedAtMs: number | undefined;
-  while (Date.now() < deadline) {
-    const activeDescendants = countActiveDescendantRuns(params.sessionKey);
+  while (Date.now() < deadline && !params.abortSignal?.aborted) {
+    const activeDescendants =
+      params.runStartedAt === undefined
+        ? countActiveDescendantRuns(params.sessionKey)
+        : Math.max(
+            countActiveDescendantRuns(params.sessionKey),
+            countUnsettledDescendantRunsSince(params.sessionKey, params.runStartedAt),
+          );
     if (activeDescendants > 0) {
       sawActiveDescendants = true;
       drainedAtMs = undefined;
-      await new Promise((resolve) => setTimeout(resolve, CRON_SUBAGENT_WAIT_POLL_MS));
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      continue;
+    }
+    if (
+      sawActiveDescendants &&
+      params.parentSessionId &&
+      isEmbeddedPiRunActive(params.parentSessionId)
+    ) {
+      // A completion callback started a parent turn; wait for its final reply
+      // instead of reading a mid-turn assistant message.
+      drainedAtMs = undefined;
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
       continue;
     }
     if (!sawActiveDescendants) {
@@ -135,10 +190,13 @@ export async function waitForDescendantSubagentSummary(params: {
     ) {
       return latest;
     }
-    if (Date.now() - drainedAtMs >= CRON_SUBAGENT_FINAL_REPLY_GRACE_MS) {
+    if (Date.now() - drainedAtMs >= finalReplyGraceMs) {
       return undefined;
     }
-    await new Promise((resolve) => setTimeout(resolve, CRON_SUBAGENT_WAIT_POLL_MS));
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+  if (params.abortSignal?.aborted) {
+    return undefined;
   }
   const latest = (await readLatestAssistantReply({ sessionKey: params.sessionKey }))?.trim();
   if (

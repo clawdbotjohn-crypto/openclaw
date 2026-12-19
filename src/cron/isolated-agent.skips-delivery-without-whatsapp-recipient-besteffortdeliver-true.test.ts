@@ -2,7 +2,8 @@ import "./isolated-agent.mocks.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { runEmbeddedPiAgent } from "../agents/pi-embedded.js";
 import { runSubagentAnnounceFlow } from "../agents/subagent-announce.js";
 import * as subagentRegistry from "../agents/subagent-registry.js";
 import type { CliDeps } from "../cli/deps.js";
@@ -622,6 +623,111 @@ describe("runCronIsolatedAgentTurn", () => {
     await expectBestEffortTelegramNotDelivered({
       text: "hello from cron",
       mediaUrl: "https://example.com/img.png",
+    });
+  });
+
+  describe("announce after subagents", () => {
+    const CRON_SESSION_KEY = "agent:main:cron:job-1";
+    const CHILD_RUN_ID = "child-run-1";
+
+    // The real announce flow defers (returns false) while the cron session still has
+    // pending descendant callbacks; that is the live "cron announce delivery failed".
+    beforeEach(() => {
+      subagentRegistry.resetSubagentRegistryForTests({ persist: false });
+      vi.mocked(runSubagentAnnounceFlow).mockResolvedValue(false);
+    });
+
+    afterEach(() => {
+      subagentRegistry.resetSubagentRegistryForTests({ persist: false });
+    });
+
+    function mockParentTurnSpawningChild(text: string) {
+      vi.mocked(runEmbeddedPiAgent).mockImplementation(async () => {
+        const now = Date.now();
+        // The child finished, but its completion callback into the parent is still pending.
+        subagentRegistry.addSubagentRunForTests({
+          runId: CHILD_RUN_ID,
+          childSessionKey: "agent:main:subagent:child-1",
+          requesterSessionKey: CRON_SESSION_KEY,
+          requesterDisplayKey: CRON_SESSION_KEY,
+          task: "Reply with exactly: child-ok",
+          cleanup: "keep",
+          createdAt: now,
+          startedAt: now,
+          endedAt: now,
+          outcome: { status: "ok" },
+          expectsCompletionMessage: true,
+        });
+        return {
+          payloads: [{ text }],
+          meta: { durationMs: 5, agentMeta: { sessionId: "s", provider: "p", model: "m" } },
+        };
+      });
+    }
+
+    function mockChildCallbackProducingParentReply(text: string, delayMs = 40) {
+      let callbackDone = false;
+      setTimeout(() => {
+        const entry = subagentRegistry
+          .listDescendantRunsForRequester(CRON_SESSION_KEY)
+          .find((run) => run.runId === CHILD_RUN_ID);
+        if (entry) {
+          entry.cleanupCompletedAt = Date.now();
+        }
+        callbackDone = true;
+      }, delayMs);
+      vi.mocked(callGateway).mockImplementation(async (request: { method?: string }) => {
+        if (request.method === "chat.history") {
+          return {
+            messages: callbackDone
+              ? [{ role: "assistant", content: [{ type: "text", text }] }]
+              : [],
+          };
+        }
+        return undefined;
+      });
+    }
+
+    it("delivers an already-final reply while descendant callbacks are still pending", async () => {
+      await withTelegramAnnounceFixture(async ({ home, storePath, deps }) => {
+        mockParentTurnSpawningChild("Final report: child-ok");
+
+        const res = await runExplicitTelegramAnnounceTurn({ home, storePath, deps });
+
+        expectDeliveredOk(res);
+        expect(res.error).toBeUndefined();
+        expectDirectTelegramDelivery(deps, { chatId: "123", text: "Final report: child-ok" });
+      });
+    });
+
+    it("waits for the post-callback parent reply instead of failing on an interim NO_REPLY", async () => {
+      await withTelegramAnnounceFixture(async ({ home, storePath, deps }) => {
+        mockParentTurnSpawningChild("Waiting for the child's completion event.\n\nNO_REPLY");
+        mockChildCallbackProducingParentReply("Delivery test OK, child said: child-ok");
+
+        const res = await runExplicitTelegramAnnounceTurn({ home, storePath, deps });
+
+        expectDeliveredOk(res);
+        expect(res.error).toBeUndefined();
+        expect(res.outputText).toBe("Delivery test OK, child said: child-ok");
+        expectDirectTelegramDelivery(deps, {
+          chatId: "123",
+          text: "Delivery test OK, child said: child-ok",
+        });
+      });
+    });
+
+    it("stays silent when the post-callback parent reply is NO_REPLY", async () => {
+      await withTelegramAnnounceFixture(async ({ home, storePath, deps }) => {
+        mockParentTurnSpawningChild("Waiting for the child's completion event.\n\nNO_REPLY");
+        mockChildCallbackProducingParentReply("NO_REPLY");
+
+        const res = await runExplicitTelegramAnnounceTurn({ home, storePath, deps });
+
+        expect(res.status).toBe("ok");
+        expect(res.error).toBeUndefined();
+        expect(deps.sendMessageTelegram).not.toHaveBeenCalled();
+      });
     });
   });
 });
